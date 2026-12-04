@@ -336,7 +336,6 @@ class Patroni(AbstractPatroniDaemon, ClusterSite, Tags):
         self.api = RestApiServer(self, self.config['restapi'])
         self.ha = Ha(self)
         self.postgresql.stopping = lambda: self.received_sigterm
-        self._api_started = False
         self.shutdown_guard = ShutdownGuard(
             is_requested=lambda: self.received_sigterm, on_request=self.shutdown_requested,
             on_timeout=self.logger.report_shutdown_timeout, force_stop=self.ha.shutdown_fence)
@@ -430,9 +429,13 @@ class Patroni(AbstractPatroniDaemon, ClusterSite, Tags):
             * Postgres configuration;
             * DCS configuration.
 
+        .. note::
+            A failed REST API reload is logged and does not stop the remaining reloads.
+
         :param sighup: if it is related to a SIGHUP signal.
         :param local: if there has been changes to the local configuration file.
         """
+        from patroni.api import RestApiConfigError
         from patroni.config import ROLE_CONFIG_SUFFIX_MAP
 
         try:
@@ -440,9 +443,14 @@ class Patroni(AbstractPatroniDaemon, ClusterSite, Tags):
             if local:
                 self._tags = self._get_tags()
                 self.request.reload_config(self.config)
-            received_new_cert = sighup and self.api.reload_local_certificate()
-            if local or received_new_cert:
-                self.api.reload_config(self.config['restapi'])
+            try:
+                received_new_cert = sighup and self.api.reload_local_certificate()
+                if local or received_new_cert:
+                    self.api.reload_config(self.config['restapi'])
+            except RestApiConfigError as e:
+                logger.error('Failed to reload REST API configuration: %s', e)
+            except Exception:
+                logger.exception('Failed to reload REST API configuration')
             self.watchdog.reload_config(self.config)
             if self.watchdog.needs_immediate_keepalive:
                 # Not every DCS starts the next cycle right away when the TTL changes, so the HA loop would sleep for
@@ -503,7 +511,6 @@ class Patroni(AbstractPatroniDaemon, ClusterSite, Tags):
         # Arm the guard before starting services: even joining their threads during shutdown may block.
         self.shutdown_guard.start(set_armed)
         self.api.start()
-        self._api_started = True
         self.next_run = time.monotonic()
         super(Patroni, self).run()
 
@@ -540,20 +547,20 @@ class Patroni(AbstractPatroniDaemon, ClusterSite, Tags):
     def _shutdown(self) -> None:
         """Perform shutdown of ``patroni`` daemon process.
 
-        Shut down the REST API and the HA handler.
+        Stop the REST API, shut down HA, then wait for active REST API handlers.
         """
         from patroni import thread_pool
 
-        if self._api_started:
-            try:
-                self.api.shutdown()
-            except Exception:
-                logger.exception('Exception during RestApi.shutdown')
+        try:
+            self.api.shutdown()
+        except Exception:
+            logger.exception('Exception during RestApi.shutdown')
         try:
             self.ha.shutdown()
         except Exception:
             logger.exception('Exception during Ha.shutdown')
 
+        self.api.wait()
         thread_pool.get_executor().shutdown(wait=False)
 
     def shutdown(self) -> None:

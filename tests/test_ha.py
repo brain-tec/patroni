@@ -2,6 +2,7 @@ import datetime
 import os
 import sys
 
+from threading import Event, Thread
 from unittest.mock import MagicMock, Mock, mock_open, patch, PropertyMock
 
 import etcd
@@ -801,6 +802,12 @@ class TestHa(PostgresInit):
             self.assertEqual(self.ha.run_cycle(), 'DCS is not accessible')
             self.assertEqual(mock_logger.call_args_list[0][0][0], 'Failed to fetch current wal lsn: %r')
 
+        del self.ha.load_cluster_from_dcs
+        self.ha.dcs.get_cluster = Mock(return_value=get_cluster_initialized_without_leader())
+        with patch.object(self.ha, '_do_reinitialize') as reinitialize:
+            self.assertIsNone(self.ha.reinitialize(from_leader=True))
+        self.assertEqual(reinitialize.call_args[0][0].leader.name, 'leader')
+
     def test_no_dcs_connection_replica_failsafe_not_enabled_but_active(self):
         self.ha.load_cluster_from_dcs = Mock(side_effect=DCSError('Etcd is not responding properly'))
         self.ha.cluster = get_cluster_initialized_with_leader()
@@ -1043,6 +1050,35 @@ class TestHa(PostgresInit):
         self.ha.state_handler.name = self.ha.cluster.leader.name
         self.assertIsNotNone(self.ha.reinitialize())
 
+    def test_reinitialize_checks_shutdown_before_load(self):
+        with patch.object(self.ha, '_async_executor') as executor:
+            executor.__enter__.side_effect = self.ha.patroni.request_shutdown
+            for _ in range(2):
+                self.assertEqual(self.ha.reinitialize(force=True), 'shutdown already in progress')
+            executor.__enter__.assert_called_once_with()
+        self.ha.load_cluster_from_dcs.assert_not_called()
+
+    def test_force_reinitialize_waits_without_executor_lock(self):
+        self.ha.cluster = get_cluster_initialized_with_leader()
+        executor = self.ha._async_executor
+        action = executor.schedule('restart')
+        started, release = Event(), Event()
+
+        def work():
+            started.set()
+            release.wait(5)
+
+        worker = Thread(target=executor.run, args=(action, work), daemon=True)
+        request = Thread(target=self.ha.reinitialize, args=(True,), daemon=True)
+        self.addCleanup(release.set)
+        with patch.object(executor._cancellable, 'cancel', release.set), patch.object(executor, 'run_async') as run:
+            worker.start()
+            self.assertTrue(started.wait(3))
+            request.start()
+            request.join(3)
+            self.assertFalse(request.is_alive(), 'forced reinitialize did not finish')
+            run.assert_called_once()
+
     @patch('time.sleep', Mock())
     def test_restart(self):
         self.assertEqual(self.ha.restart({}), (True, 'restarted successfully'))
@@ -1095,6 +1131,16 @@ class TestHa(PostgresInit):
             self.assertEqual(self.ha.reinitialize(force=True), 'I am the leader, can not reinitialize')
             dispatch.assert_not_called()
         self.assertEqual(executor.scheduled_action, 'promote')
+
+        promotion = executor.current_action
+        self.ha.dcs.get_cluster = Mock(return_value=before)
+        with patch.object(executor, 'schedule', side_effect=AssertionError), \
+                patch.object(executor, 'cancel', side_effect=AssertionError):
+            for force in (False, True):
+                self.ha.dcs.get_cluster.reset_mock()
+                self.assertEqual(self.ha.reinitialize(force=force), 'promote already in progress')
+                self.ha.dcs.get_cluster.assert_called_once_with()
+        self.assertIs(executor.current_action, promotion)
 
     @patch('time.sleep', Mock())
     @patch.object(ConfigHandler, 'replace_pg_hba', Mock())
@@ -1772,13 +1818,35 @@ class TestHa(PostgresInit):
         self.assertIsNone(self.ha.post_recover())
 
     def test_schedule_future_restart(self):
-        self.ha.patroni.scheduled_restart = {}
-        # do the restart 2 times. The first one should succeed, the second one should fail
-        self.assertTrue(self.ha.schedule_future_restart({'schedule': future_restart_time}))
-        self.assertFalse(self.ha.schedule_future_restart({'schedule': future_restart_time}))
+        def finish_previous_restart():
+            self.p.postmaster_start_time.return_value = 'new postmaster'
+            self.ha.patroni.scheduled_restart = {}
 
-    def test_delete_future_restarts(self):
-        self.ha.delete_future_restart()
+        with patch.object(self.ha, '_async_executor') as lock:
+            lock.__enter__.side_effect = finish_previous_restart
+            self.assertTrue(self.ha.schedule_future_restart({'schedule': future_restart_time}))
+        self.assertEqual(self.ha.patroni.scheduled_restart['postmaster_start_time'], 'new postmaster')
+        self.assertFalse(self.ha.schedule_future_restart({'schedule': future_restart_time}))
+        self.assertTrue(self.ha.delete_future_restart())
+        with patch.object(self.p, 'postmaster_start_time', side_effect=self.ha.patroni.request_shutdown) as query:
+            for _ in range(2):
+                self.assertIs(self.ha.schedule_future_restart({'schedule': future_restart_time}), False)
+            query.assert_called_once_with()
+        self.assertEqual(self.ha.patroni.scheduled_restart, {})
+
+    def test_restart_requests_after_sigterm(self):
+        for method, args, expected in ((self.ha.restart, ({},), (False, 'shutdown already in progress')),
+                                       (self.ha.schedule_future_restart, ({'schedule': future_restart_time},), False),
+                                       (self.ha.delete_future_restart, (), False)):
+            self.ha.patroni.received_sigterm = False
+            with self.subTest(method=method.__name__), \
+                    patch.object(self.ha, '_async_executor', wraps=self.ha._async_executor) as executor:
+                executor.__enter__.side_effect = self.ha.patroni.request_shutdown
+                for _ in range(2):
+                    self.assertEqual(method(*args), expected)
+                executor.__enter__.assert_called_once_with()
+        self.p.postmaster_start_time.assert_not_called()
+        self.assertEqual(self.ha.patroni.scheduled_restart['schedule'], future_restart_time)
 
     def test_evaluate_scheduled_restart(self):
         self.p.postmaster_start_time = Mock(return_value=str(postmaster_start_time))
@@ -2700,6 +2768,95 @@ class TestHa(PostgresInit):
         mock_write_sync.assert_not_called()
         self.assertEqual(mock_set_sync.call_count, 1)
         self.assertEqual(mock_set_sync.call_args_list[0][0], ('ANY 1 (foo)',))
+
+    def _setup_quorum_replication(self, voters, quorum, synchronous_standby_names):
+        self.p._major_version = 150000
+        self.p.name = 'leader'
+        leader = Leader(0, 0, Member(0, 'leader', 28, {'state': PostgresqlState.RUNNING}))
+        members = [leader.member] + [Member(0, name, 28, {'state': PostgresqlState.RUNNING}) for name in voters]
+        self.ha.cluster = get_cluster(SYSID, leader, members, None, SyncState(0, 'leader', ','.join(voters), quorum))
+        state = {'synchronous_standby_names': synchronous_standby_names, 'synchronous_commit': 'on'}
+
+        def set_synchronous_standby_names(value):
+            state['synchronous_standby_names'] = value  # PostgreSQL applies it immediately
+            return True
+
+        self.p.config.set_synchronous_standby_names = Mock(side_effect=set_synchronous_standby_names)
+        self.ha.dcs.write_sync_state = Mock(side_effect=lambda leader, voters, quorum, version:
+                                            SyncState(1, leader, ','.join(sorted(voters)), quorum))
+        return state
+
+    @staticmethod
+    def _quorum_replicas(**flush_lsn):
+        return [{'pid': ord(name), 'application_name': name, 'sync_state': 'quorum', 'flush_lsn': lsn}
+                for name, lsn in flush_lsn.items()]
+
+    @patch.object(global_config.__class__, 'is_synchronous_mode', PropertyMock(return_value=True))
+    @patch.object(global_config.__class__, 'is_quorum_commit_mode', PropertyMock(return_value=True))
+    @patch.object(global_config.__class__, 'synchronous_node_count', PropertyMock(return_value=2))
+    def test__process_quorum_replication_stricter_names(self):
+        state = self._setup_quorum_replication('abcd', 2, 'ANY 2 (a,b,c,d)')
+        state.update(wal_position=100, pg_stat_replication=self._quorum_replicas(a=100, b=100, c=100, d=100))
+        with patch.object(Postgresql, '_cluster_info_state_get', side_effect=lambda name: state.get(name)):
+            self.ha.process_sync_replication()  # all nodes confirmed ANY 2 (a,b,c,d)
+
+            # A commit at 160 was acknowledged by a and b only, and they are gone.
+            state.update(wal_position=170, pg_stat_replication=self._quorum_replicas(c=105, d=110))
+            self.ha.process_sync_replication()
+            self.p.config.set_synchronous_standby_names.assert_called_once_with('ANY 2 (c,d)')
+            # c and d didn't receive the commit, neither of them may win the leader race alone
+            self.ha.dcs.write_sync_state.assert_not_called()
+
+            # After restart Patroni doesn't know that synchronous_standby_names became stricter
+            self.p.sync_handler.reset_state()
+            self.ha.process_sync_replication()
+            self.ha.dcs.write_sync_state.assert_not_called()
+
+            # e joined before c and d caught up
+            self.ha.cluster.members.append(Member(0, 'e', 28, {'state': PostgresqlState.RUNNING}))
+            state.update(wal_position=200, pg_stat_replication=self._quorum_replicas(c=150, d=150, e=150))
+            self.ha.process_sync_replication()
+            self.p.config.set_synchronous_standby_names.assert_called_with('ANY 2 (c,d,e)')
+            self.ha.dcs.write_sync_state.assert_called_once_with('leader', CaseInsensitiveSet('abcde'), 3, version=0)
+            self.ha.cluster = get_cluster(SYSID, self.ha.cluster.leader, self.ha.cluster.members, None,
+                                          SyncState(1, 'leader', 'a,b,c,d,e', 3))
+
+            state.update(wal_position=210, pg_stat_replication=self._quorum_replicas(c=170, d=165, e=150))
+            self.ha.process_sync_replication()
+            self.ha.dcs.write_sync_state.assert_called_once()
+
+            # ANY 2 (c,d,e) is less strict, c and d don't have to reach the position at which it was noticed
+            state.update(wal_position=220, pg_stat_replication=self._quorum_replicas(c=175, d=170, e=150))
+            self.ha.process_sync_replication()
+            self.assertEqual(self.ha.dcs.write_sync_state.call_args_list,
+                             [(('leader', CaseInsensitiveSet('abcde'), 3), {'version': 0}),
+                              (('leader', CaseInsensitiveSet('cde'), 1), {'version': 1})])
+
+    @patch.object(global_config.__class__, 'is_synchronous_mode', PropertyMock(return_value=True))
+    @patch.object(global_config.__class__, 'is_quorum_commit_mode', PropertyMock(return_value=True))
+    @patch.object(global_config.__class__, 'synchronous_node_count', PropertyMock(return_value=2))
+    def test__process_quorum_replication_stricter_first_to_any(self):
+        def cluster_info_state_get(name):
+            if name == 'pg_stat_replication':  # PostgreSQL reports the sync_state 'quorum' only under ANY
+                sync_state = 'quorum' if state['synchronous_standby_names'].startswith('ANY ') else 'potential'
+                return [dict(r, sync_state=sync_state) for r in state['pg_stat_replication']]
+            return state.get(name)
+
+        # The quorum 2 of (a,b) is too high to add another voter, the third standby is either c or a new one
+        for standby in ('c', 'd'):
+            with self.subTest(standby=standby):
+                self.p.sync_handler.reset_state()
+                state = self._setup_quorum_replication('ab', 2, 'FIRST 2 (a,b,c)')
+                self.ha.cluster.members.append(Member(0, standby, 28, {'state': PostgresqlState.RUNNING}))
+                state.update(wal_position=100,
+                             pg_stat_replication=self._quorum_replicas(a=100, b=100, **{standby: 100}))
+                with patch.object(Postgresql, '_cluster_info_state_get', side_effect=cluster_info_state_get):
+                    self.ha.process_sync_replication()
+                # FIRST is replaced before the retry, also when the names and the count don't change
+                self.p.config.set_synchronous_standby_names.assert_called_once_with(f'ANY 2 (a,b,{standby})')
+                self.assertEqual(self.ha.dcs.write_sync_state.call_args_list,
+                                 [(('leader', CaseInsensitiveSet(), 0), {'version': 0}),
+                                  (('leader', CaseInsensitiveSet('ab' + standby), 1), {'version': 1})])
 
     def test_is_failover_possible(self):
         self.p._major_version = 140000  # supports_multiple_sync
