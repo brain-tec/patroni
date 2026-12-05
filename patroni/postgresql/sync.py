@@ -2,7 +2,7 @@ import logging
 import re
 import time
 
-from collections import defaultdict
+from collections import OrderedDict
 from copy import deepcopy
 from itertools import zip_longest
 from typing import Collection, List, NamedTuple, Optional, TYPE_CHECKING
@@ -11,6 +11,7 @@ from .. import global_config
 from ..collections import CaseInsensitiveDict, CaseInsensitiveSet
 from ..dcs import Cluster, Member
 from ..psycopg import quote_ident
+from ..quorum import quorum_catchup_required
 from ..utils import SyncCrossSiteMode
 from .misc import PostgresqlState
 
@@ -224,6 +225,7 @@ class _ReplicaList(List[_Replica]):
 
     :ivar max_lsn: maximum value of ``_Replica.lsn`` among all values. In case if there is just one
                    element in the list we take value of ``pg_current_wal_flush_lsn()``.
+    :ivar sort_col: column of ``pg_stat_replication`` used for ``_Replica.lsn``.
     """
 
     def __init__(self, postgresql: 'Postgresql', cluster: Cluster) -> None:
@@ -240,6 +242,7 @@ class _ReplicaList(List[_Replica]):
             'remote_apply': 'replay',
             'remote_write': 'write'
         }.get(postgresql.synchronous_commit(), 'flush') + '_lsn'
+        self.sort_col = sort_col
 
         members = CaseInsensitiveDict({m.name: m for m in cluster.members
                                        if m.is_running and not m.nosync and m.name.lower() != postgresql.name.lower()})
@@ -309,33 +312,71 @@ class SyncHandler(object):
         promote is equal to the last value observed by the former primary, replicas would be counted as synchronous
         without reaching the WAL position of the new primary.
         """
-        self._synchronous_standby_names = ''  # last known value of synchronous_standby_names
+        self._synchronous_standby_names: Optional[str] = None  # last known value of synchronous_standby_names
         self._ssn_data = deepcopy(_EMPTY_SSN)
         self._primary_flush_lsn = 0
+        # position that each replication connection has to reach in quorum commit mode
+        self._replica_targets = CaseInsensitiveDict({})  # keys: member names, values: (connection pid, LSN)
         # "sync" replication connections, that were verified to reach self._primary_flush_lsn at some point
         self._ready_replicas = CaseInsensitiveDict({})  # keys: member names, values: connection pids
+        self._ready_lsn_column = ''  # column of pg_stat_replication used to verify self._ready_replicas
+        # synchronous_standby_names became stricter in quorum commit mode and the /sync key doesn't reflect it yet
+        self._quorum_catchup_pending = False
+
+    @property
+    def quorum_catchup_pending(self) -> bool:
+        """``True`` if quorum catch-up is pending, as of the last :meth:`current_state` call.
+
+        It starts when ``synchronous_standby_names`` becomes stricter in quorum commit mode, see
+        :func:`~patroni.quorum.quorum_catchup_required`. It ends when the ``/sync`` key reflects the stricter value,
+        that is any ``len(voters) - quorum`` voters include the required number of nodes from
+        ``synchronous_standby_names``.
+        """
+        return self._quorum_catchup_pending
 
     def _handle_synchronous_standby_names_change(self) -> None:
         """Handles changes of "synchronous_standby_names" GUC.
 
         If "synchronous_standby_names" was changed, we need to check that newly added replicas have
         reached `self._primary_flush_lsn`. Only after that they could be counted as synchronous.
+
+        In quorum commit mode a stricter value doesn't prove that remaining replicas have WAL that was acknowledged
+        under the previous value. Therefore all of them need to reach `self._primary_flush_lsn` again and the quorum
+        catch-up is pending until the ``/sync`` key reflects the new value. The same applies to the first value
+        after :meth:`reset_state`, because the previous value is unknown. A less strict value doesn't change the
+        position that remaining replicas have to reach, as long as they use the same replication connection.
         """
         synchronous_standby_names = self._postgresql.synchronous_standby_names()
         if synchronous_standby_names == self._synchronous_standby_names:
             return
 
+        unknown = self._synchronous_standby_names is None
         self._synchronous_standby_names = synchronous_standby_names
+        if unknown and not synchronous_standby_names:
+            return  # nothing to confirm, and during promotion the WAL marker below would fail in recovery
+        ssn_data = self._ssn_data
         try:
             self._ssn_data = parse_sync_standby_names(synchronous_standby_names)
         except ValueError as e:
             logger.warning('%s', e)
             self._ssn_data = deepcopy(_EMPTY_SSN)
 
+        catchup_required = unknown or bool(ssn_data.members) \
+            and quorum_catchup_required(ssn_data.num, ssn_data.members, self._ssn_data.num, self._ssn_data.members)
+        if global_config.is_quorum_commit_mode and self._ssn_data.members and catchup_required:
+            self._ready_replicas.clear()
+            self._quorum_catchup_pending = True
+
         # Invalidate cache of "sync" connections
         for app_name in list(self._ready_replicas.keys()):
             if app_name not in self._ssn_data.members:
                 del self._ready_replicas[app_name]
+
+        if not global_config.is_quorum_commit_mode or catchup_required:
+            self._replica_targets.clear()
+        for app_name in list(self._replica_targets.keys()):
+            if app_name not in self._ssn_data.members:
+                del self._replica_targets[app_name]
 
         # Newly connected replicas will be counted as sync only when reached self._primary_flush_lsn
         self._primary_flush_lsn = self._postgresql.last_operation()
@@ -353,7 +394,13 @@ END;$$""")
         :param cluster: current cluster topology from DCS
         :param replica_list: collection of replicas that we want to evaluate.
         """
+        if replica_list.sort_col != self._ready_lsn_column:  # e.g. reaching write_lsn doesn't prove a flush
+            self._ready_lsn_column = replica_list.sort_col
+            self._ready_replicas.clear()
         for replica in replica_list:
+            # a new replication connection, e.g. after reinitialize, has to be confirmed again
+            if self._ready_replicas.get(replica.application_name, replica.pid) != replica.pid:
+                del self._ready_replicas[replica.application_name]
             # if standby name is listed in the /sync key we can count it as synchronous, otherwise
             # it becomes really synchronous when sync_state = 'sync' and it is known that it managed to catch up
             if replica.application_name not in self._ready_replicas\
@@ -361,7 +408,12 @@ END;$$""")
                 if global_config.is_quorum_commit_mode:
                     # When quorum commit is enabled we can't check against cluster.sync because nodes
                     # are written there when at least one of them caught up with _primary_flush_lsn.
-                    if replica.lsn >= self._primary_flush_lsn\
+                    pid, lsn = self._replica_targets.get(replica.application_name,
+                                                         (replica.pid, self._primary_flush_lsn))
+                    if pid != replica.pid:  # the new connection might lack WAL acknowledged by the old one
+                        lsn = self._postgresql.last_operation()
+                    self._replica_targets[replica.application_name] = (replica.pid, lsn)
+                    if replica.lsn >= lsn\
                             and (replica.sync_state == 'quorum'
                                  or (not self._postgresql.supports_quorum_commit
                                      and replica.sync_state in ('sync', 'potential'))):
@@ -374,18 +426,18 @@ END;$$""")
 
     @staticmethod
     def pick_replicas_site_balanced(current_site: str, replicas: List[_Replica]) -> List[_Replica]:
-        site_replicas: defaultdict[Optional[str], List[_Replica]] = defaultdict(list)
+        site_replicas: OrderedDict[str, List[_Replica]] = OrderedDict()
         for replica in replicas:
-            site_replicas[replica.site or ''].append(replica)
+            site_replicas.setdefault(replica.site or '', []).append(replica)
 
         # Create selection order: pick one from each remote site, then local, then repeat.
         # Nodes with site not defined are added at the end.
-        # Ensure consistent sites order with sorting.
-        remote_lists = [val for site, val in sorted(site_replicas.items()) if site not in (current_site, '')]
+        # Remote sites are ordered by their top replica, because *replicas* are sorted by priority.
+        remote_lists = [val for site, val in site_replicas.items() if site not in (current_site, '')]
         all_iters = remote_lists + [site_replicas.get(current_site, [])]
         result = [replica for vals in zip_longest(*all_iters) for replica in vals if replica is not None]
 
-        return result + site_replicas['']
+        return result + site_replicas.get('', [])
 
     def current_state(self, cluster: Cluster) -> _SyncState:
         """Find the best candidates to be the synchronous standbys.
@@ -429,8 +481,6 @@ END;$$""")
             selection_order = sorted_replicas
         elif cross_site_mode == SyncCrossSiteMode.BALANCED:
             selection_order = self.pick_replicas_site_balanced(self._postgresql.site, sorted_replicas)
-            if global_config.is_quorum_commit_mode:
-                selection_order = sorted(selection_order, key=lambda x: x.nofailover)
         elif cross_site_mode in (SyncCrossSiteMode.REMOTE_ONLY, SyncCrossSiteMode.PREFER_REMOTE):
             selection_order = remote_replicas
             if cross_site_mode == SyncCrossSiteMode.PREFER_REMOTE:
@@ -444,8 +494,11 @@ END;$$""")
                            if sync_node_maxlag <= 0 or replica_list.max_lsn - node.lsn <= sync_node_maxlag]
         additional_replicas = [node for node in additional_replicas
                                if sync_node_maxlag <= 0 or replica_list.max_lsn - node.lsn <= sync_node_maxlag]
-        additional_count = max(0, sync_node_count - len(selection_order))
-        for replica in selection_order + additional_replicas[:additional_count]:
+        # Replicas from the other sites only make up for missing promotable replicas.
+        additional_count = max(0, sync_node_count - sum(not node.nofailover for node in selection_order))
+        # Promotable replicas first, the site-based order is kept otherwise.
+        candidates = sorted(selection_order + additional_replicas[:additional_count], key=lambda x: x.nofailover)
+        for replica in candidates:
             if global_config.is_quorum_commit_mode:
                 # We do not add nodes with `nofailover` enabled because that reduces availability.
                 # We need to check LSN quorum only among nodes that are promotable because
@@ -460,6 +513,13 @@ END;$$""")
                     sync_confirmed.add(replica.application_name)
                 if len(active) >= sync_node_count:
                     break
+
+        if self._quorum_catchup_pending:
+            voters = CaseInsensitiveSet(cluster.sync.voters)
+            # the /sync key can't lose commits that reached len(voters) - quorum voters
+            self._quorum_catchup_pending = quorum_catchup_required(
+                len(voters) - cluster.sync.quorum, voters,
+                min(self._ssn_data.num, len(self._ssn_data.members)), self._ssn_data.members)
 
         # We need to handle old case of synchronous_standby_names='*' and when Patroni is restarted while PostgreSQL
         # is running and replace it with __patroni_strict_sync_replica_placeholder__. It requires having non-empty

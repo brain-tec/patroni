@@ -7,11 +7,10 @@ import unittest
 
 from threading import Thread, Timer
 from unittest import mock
-from unittest.mock import Mock, mock_open, patch, PropertyMock
+from unittest.mock import Mock, mock_open, patch
 
 import urllib3
 
-from patroni import global_config
 from patroni.dcs import get_dcs
 from patroni.dcs.kubernetes import Cluster, k8s_client, k8s_config, K8sConfig, K8sConnectionFailed, \
     K8sException, K8sObject, Kubernetes, KubernetesError, KubernetesRetriableException, Retry, \
@@ -19,7 +18,6 @@ from patroni.dcs.kubernetes import Cluster, k8s_client, k8s_config, K8sConfig, K
 from patroni.interrupt import WatchInterrupted
 from patroni.postgresql.misc import PostgresqlRole, PostgresqlState
 from patroni.postgresql.mpp import get_mpp
-from patroni.utils import SyncCrossSiteMode
 
 from . import HangingHTTPServer, MockResponse, read_after_kill_stream, SleepException
 
@@ -300,8 +298,9 @@ class TestKubernetesConfigMaps(BaseTestKubernetes):
 
     @patch.object(k8s_client.CoreV1Api, 'read_namespaced_config_map', create=True)
     def test_attempt_to_acquire_leader(self, mock_read):
-        metadata = k8s_client.V1ObjectMeta(resource_version='2', labels={'f': 'b'}, name='test',
-                                           annotations={'optime': '1234', 'leader': 'p-0', 'transitions': '0',
+        del self.k._kinds.get(self.k.leader_path).metadata.annotations['leader']
+        metadata = k8s_client.V1ObjectMeta(resource_version='2', labels={'f': 'b'}, name=self.k.leader_path,
+                                           annotations={'optime': '1234', 'leader': 'p-0', 'transitions': '1',
                                                         'renewTime': 'now', 'acquireTime': 'now', 'ttl': '30'})
         mock_read.return_value = k8s_client.V1ConfigMap(metadata=metadata)
         self.k.get_cluster = Mock(return_value=self.k.get_cluster())
@@ -312,6 +311,9 @@ class TestKubernetesConfigMaps(BaseTestKubernetes):
             mock_patch.side_effect = k8s_client.rest.ApiException(409, '')
             self.k._isotime = Mock(return_value='now')
             self.assertTrue(self.k.attempt_to_acquire_leader())
+            with patch.object(self.k, 'patch_or_create', return_value=True) as release:
+                self.assertTrue(self.k.delete_leader(None))
+                release.assert_called_once_with(self.k.leader_path, {'leader': None}, '2', True, False, [])
 
             mock_read.side_effect = Exception
             self.assertFalse(self.k.attempt_to_acquire_leader())
@@ -518,16 +520,8 @@ class TestKubernetesEndpoints(BaseTestKubernetes):
         self.assertFalse(self.k.delete_sync_state(1))
 
     @patch.object(k8s_client.CoreV1Api, 'patch_namespaced_endpoints', mock_namespaced_kind, create=True)
-    @patch.object(global_config.__class__, 'sync_cross_site_mode',
-                  PropertyMock(return_value=SyncCrossSiteMode.LOCAL_ONLY))
-    @patch('patroni.dcs.kubernetes.Kubernetes.sync_state')
-    def test_write_sync_state(self, mock_sync_state):
+    def test_write_sync_state(self):
         self.assertIsNotNone(self.k.write_sync_state('a', ['b'], 0, 1))
-
-        # test SyncState when leader is siteless
-        self.k._site = None
-        self.k.write_sync_state('a', ['b'], 0, 1)
-        mock_sync_state.assert_called_with('a', ['b'], 0, SyncCrossSiteMode.ANY)
 
     @patch.object(k8s_client.CoreV1Api, 'patch_namespaced_pod', mock_namespaced_kind, create=True)
     @patch.object(k8s_client.CoreV1Api, 'create_namespaced_endpoints', mock_namespaced_kind, create=True)

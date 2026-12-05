@@ -9,7 +9,6 @@ from patroni.postgresql import Postgresql, PostgresqlState
 from patroni.postgresql.config import ConfigHandler
 from patroni.postgresql.misc import PostgresqlRole
 from patroni.postgresql.slots import SlotsHandler
-from patroni.utils import SyncCrossSiteMode
 
 from . import BaseTestPostgresql, mock_available_gucs, psycopg_connect
 
@@ -32,8 +31,7 @@ class TestSync(BaseTestPostgresql):
         self.s = self.p.sync_handler
         config = ClusterConfig(1, {'synchronous_mode': True}, 1)
         self.cluster = Cluster(True, config, self.leader, Status.empty(), [self.me, self.other, self.leadermem],
-                               None, SyncState(0, self.me.name, self.leadermem.name, 0, SyncCrossSiteMode.ANY),
-                               None, None, None)
+                               None, SyncState(0, self.me.name, self.leadermem.name, 0), None, None, None)
         global_config.update(self.cluster)
 
     @patch.object(Postgresql, 'last_operation', Mock(return_value=1))
@@ -127,6 +125,93 @@ class TestSync(BaseTestPostgresql):
                 {'pid': 200, 'application_name': a, 'sync_state': 'quorum', 'flush_lsn': 2},
                 {'pid': 201, 'application_name': b, 'sync_state': 'quorum', 'flush_lsn': 3}]
             self.assertEqual(self.s.current_state(self.cluster).sync_confirmed, CaseInsensitiveSet([b]))
+
+    @patch.object(Postgresql, 'last_operation', Mock(return_value=1))
+    def test_current_state_empty_after_reset(self):
+        # there is nothing to confirm, and during promotion the WAL marker would fail in recovery
+        with patch.object(Postgresql, '_cluster_info_state_get', side_effect=['', 'on', None]), \
+                patch.object(Postgresql, 'query') as mock_query:
+            self.assertEqual(self.s.current_state(self.cluster).sync_confirmed, CaseInsensitiveSet())
+        mock_query.assert_not_called()
+
+    def test_current_state_quorum_stricter(self):
+        self.cluster.config.data['synchronous_mode'] = 'quorum'
+        global_config.update(self.cluster)
+        members = [Member(0, name, 28, {'state': PostgresqlState.RUNNING}) for name in 'abc']
+
+        def replicas(flush_lsn, **replay_lsn):
+            return [{'pid': ord(name), 'application_name': name, 'sync_state': 'quorum',
+                     'flush_lsn': flush_lsn, 'replay_lsn': lsn} for name, lsn in replay_lsn.items()]
+
+        def current_state(quorum=2):
+            cluster = Cluster(True, self.cluster.config, self.leader, Status.empty(), members,
+                              None, SyncState(0, self.p.name, 'a,b,c', quorum), None, None, None)
+            return self.s.current_state(cluster).sync_confirmed, self.s.quorum_catchup_pending
+
+        state = {'synchronous_standby_names': 'ANY 1 (a,b,c)', 'synchronous_commit': 'remote_apply',
+                 'pg_stat_replication': replicas(100, a=100, b=100, c=100)}
+        with patch.object(Postgresql, '_cluster_info_state_get', side_effect=lambda name: state[name]), \
+                patch.object(Postgresql, 'last_operation', Mock(return_value=100)) as mock_last_operation:
+            # The /sync key with quorum 2 of (a,b,c) reflects ANY 1 (a,b,c)
+            self.assertEqual(current_state(), (CaseInsensitiveSet('abc'), False))
+
+            # A commit acknowledged under ANY 1 (a,b,c) might be applied only on one node. Nodes are confirmed
+            # under ANY 2 (a,b,c) when they applied WAL up to the position where the new value was noticed.
+            mock_last_operation.return_value = 170
+            state.update(synchronous_standby_names='ANY 2 (a,b,c)',
+                         pg_stat_replication=replicas(170, a=169, b=110, c=170))
+            self.assertEqual(current_state(), (CaseInsensitiveSet('c'), True))
+            # Confirmed nodes allow to update the /sync key, but until then the catch-up is pending
+            state['pg_stat_replication'] = replicas(200, a=170, b=120, c=200)
+            self.assertEqual(current_state(), (CaseInsensitiveSet('ac'), True))
+
+            # c was reinitialized, its new replication connection has to reach the position again
+            a, b, c = replicas(210, a=200, b=120, c=100)
+            state['pg_stat_replication'] = [a, b, dict(c, pid=1)]
+            self.assertEqual(current_state(), (CaseInsensitiveSet('a'), True))
+
+            # Removing b is stricter as well
+            mock_last_operation.return_value = 250
+            state.update(synchronous_standby_names='ANY 2 (a,c)', pg_stat_replication=replicas(250, a=240, c=250))
+            self.assertEqual(current_state(), (CaseInsensitiveSet('c'), True))
+
+            # Adding b back doesn't finish the catch-up
+            mock_last_operation.return_value = 260
+            state.update(synchronous_standby_names='ANY 2 (a,b,c)',
+                         pg_stat_replication=replicas(255, a=245, b=255, c=255))
+            self.assertEqual(current_state(), (CaseInsensitiveSet('c'), True))
+
+            # a was restored, its new replication connection has to reach the position at which it was noticed
+            mock_last_operation.return_value = 270
+            a, b, c = replicas(255, a=265, b=255, c=255)
+            state['pg_stat_replication'] = [dict(a, pid=1, flush_lsn=265), dict(b, flush_lsn=260), c]
+            self.assertEqual(current_state(), (CaseInsensitiveSet('c'), True))
+
+            # Flush positions are checked against the same targets, c keeps the one at which ANY 2 (a,c) was noticed
+            state['synchronous_commit'] = 'on'
+            self.assertEqual(current_state(), (CaseInsensitiveSet('bc'), True))
+
+            # The /sync key with quorum 1 of (a,b,c) reflects ANY 2 (a,b,c), b didn't replay WAL up to its target
+            state['synchronous_commit'] = 'remote_apply'
+            self.assertEqual(current_state(quorum=1), (CaseInsensitiveSet('c'), False))
+
+            # After reset the previous value is unknown, it could be less strict than the current one
+            self.s.reset_state()
+            mock_last_operation.return_value = 300
+            state['pg_stat_replication'] = replicas(300, a=280, b=280, c=280)
+            self.assertEqual(current_state(), (CaseInsensitiveSet(), True))
+
+            # ANY 1 (a,c) and ANY 1 (a,b,c) are less strict, b has to reach the position at which it was added back
+            state['synchronous_standby_names'] = 'ANY 1 (a,c)'
+            self.assertEqual(current_state(), (CaseInsensitiveSet(), True))
+            mock_last_operation.return_value = 310
+            state.update(synchronous_standby_names='ANY 1 (a,b,c)',
+                         pg_stat_replication=replicas(305, a=305, b=305, c=305))
+            self.assertEqual(current_state(), (CaseInsensitiveSet('ac'), False))
+
+            # The placeholder used by synchronous_mode_strict can't be confirmed, there is nothing to wait for
+            state['synchronous_standby_names'] = 'ANY 1 (__patroni_strict_sync_replica_placeholder__)'
+            self.assertEqual(current_state(), (CaseInsensitiveSet(), False))
 
     @patch.object(Postgresql, 'last_operation', Mock(return_value=1))
     def test_current_state_cascading(self):
@@ -304,7 +389,7 @@ class TestSync(BaseTestPostgresql):
     def test_do_not_prick_yourself(self):
         self.p.name = self.leadermem.name
         cluster = Cluster(True, None, self.leader, 0, [self.me, self.other, self.leadermem], None,
-                          SyncState(0, self.me.name, self.leadermem.name, 0, SyncCrossSiteMode.ANY), None, None, None)
+                          SyncState(0, self.me.name, self.leadermem.name, 0), None, None, None)
 
         pg_stat_replication = [
             {'pid': 100, 'application_name': self.leadermem.name, 'sync_state': 'sync', 'flush_lsn': 1},
@@ -339,7 +424,7 @@ class TestSync(BaseTestPostgresql):
         config = ClusterConfig(1, {'synchronous_mode': True, 'synchronous_cross_site': 'local_only',
                                    'synchronous_node_count': 2}, 1)
         cluster = Cluster(True, config, leader, Status.empty(), [me, local, remote], None,
-                          SyncState(0, me.name, None, 0, SyncCrossSiteMode.LOCAL_ONLY), None, None, None)
+                          SyncState(0, me.name, None, 0), None, None, None)
         global_config.update(cluster)
         with patch.object(Postgresql, "_cluster_info_state_get", side_effect=['', 'remote_apply', pg_stat_replication]):
             self.assertEqual(self.s.current_state(cluster),
@@ -350,14 +435,14 @@ class TestSync(BaseTestPostgresql):
                                    'synchronous_node_count': 2}, 1)
         # with no local nodes
         cluster = Cluster(True, config, leader, Status.empty(), [me, remote], None,
-                          SyncState(0, me.name, None, 0, SyncCrossSiteMode.LOCAL_ONLY), None, None, None)
+                          SyncState(0, me.name, None, 0), None, None, None)
         global_config.update(cluster)
         with patch.object(Postgresql, "_cluster_info_state_get", side_effect=['', 'remote_apply', pg_stat_replication]):
             self.assertEqual(self.s.current_state(cluster), ('off', 0, CaseInsensitiveSet(), CaseInsensitiveSet(),
                                                              CaseInsensitiveSet([remote.name])))
         # with a local node
         cluster = Cluster(True, config, leader, Status.empty(), [me, local, remote], None,
-                          SyncState(0, me.name, None, 0, SyncCrossSiteMode.LOCAL_ONLY), None, None, None)
+                          SyncState(0, me.name, None, 0), None, None, None)
         global_config.update(cluster)
         with patch.object(Postgresql, "_cluster_info_state_get", side_effect=['', 'remote_apply', pg_stat_replication]):
             self.assertEqual(self.s.current_state(cluster), ('off', 0, CaseInsensitiveSet(), CaseInsensitiveSet(),
@@ -367,7 +452,7 @@ class TestSync(BaseTestPostgresql):
         config = ClusterConfig(1, {'synchronous_mode': True, 'synchronous_cross_site': 'remote_only',
                                    'synchronous_node_count': 2}, 1)
         cluster = Cluster(True, config, leader, Status.empty(), [me, local, remote], None,
-                          SyncState(0, me.name, None, 0, SyncCrossSiteMode.LOCAL_ONLY), None, None, None)
+                          SyncState(0, me.name, None, 0), None, None, None)
         global_config.update(cluster)
 
         with patch.object(Postgresql, "_cluster_info_state_get", side_effect=['', 'remote_apply', pg_stat_replication]):
@@ -384,7 +469,7 @@ class TestSync(BaseTestPostgresql):
         config = ClusterConfig(1, {'synchronous_mode': True, 'synchronous_cross_site': 'prefer_remote',
                                    'synchronous_node_count': 2}, 1)
         cluster = Cluster(True, config, leader, Status.empty(), [me, local, remote, anotherlocal], None,
-                          SyncState(0, me.name, None, 0, SyncCrossSiteMode.LOCAL_ONLY), None, None, None)
+                          SyncState(0, me.name, None, 0), None, None, None)
         global_config.update(cluster)
 
         with patch.object(Postgresql, "_cluster_info_state_get", side_effect=['', 'remote_apply', pg_stat_replication]):
@@ -408,7 +493,7 @@ class TestSync(BaseTestPostgresql):
         config = ClusterConfig(1, {'synchronous_mode': True, 'synchronous_cross_site': 'prefer_local',
                                    'synchronous_node_count': 2}, 1)
         cluster = Cluster(True, config, leader, Status.empty(), [me, local, remote], None,
-                          SyncState(0, me.name, None, 0, SyncCrossSiteMode.LOCAL_ONLY), None, None, None)
+                          SyncState(0, me.name, None, 0), None, None, None)
         pg_stat_replication = [
             {'pid': 101, 'application_name': remote.name, 'sync_state': 'async', 'flush_lsn': 1, 'replay_lsn': 1},
             {'pid': 102, 'application_name': local.name, 'sync_state': 'async', 'flush_lsn': 3, 'replay_lsn': 3}
@@ -436,7 +521,33 @@ class TestSync(BaseTestPostgresql):
         config = ClusterConfig(1, {'synchronous_mode': True, 'synchronous_cross_site': 'balanced',
                                    'synchronous_node_count': 4}, 1)
         cluster = Cluster(True, config, leader, Status.empty(), [me, local, remote, anotherlocal, diffremote, nosite],
-                          None, SyncState(0, me.name, None, 0, SyncCrossSiteMode.LOCAL_ONLY), None, None, None)
+                          None, SyncState(0, me.name, None, 0), None, None, None)
+        global_config.update(cluster)
+
+        with patch.object(Postgresql, "_cluster_info_state_get",
+                          side_effect=['', 'remote_apply', pg_stat_replication]):
+            self.assertEqual(self.s.current_state(cluster), ('off', 0, CaseInsensitiveSet(), CaseInsensitiveSet(),
+                                                             CaseInsensitiveSet([remote.name, diffremote.name,
+                                                                                 anotherlocal.name, local.name])))
+
+        # prefer_local must not use a replica without a site as a fallback
+        config = ClusterConfig(1, {'synchronous_mode': True, 'synchronous_cross_site': 'prefer_local',
+                                   'synchronous_node_count': 5}, 1)
+        cluster = Cluster(True, config, leader, Status.empty(), [me, local, remote, anotherlocal, diffremote, nosite],
+                          None, SyncState(0, me.name, None, 0), None, None, None)
+        global_config.update(cluster)
+
+        with patch.object(Postgresql, "_cluster_info_state_get",
+                          side_effect=['', 'remote_apply', pg_stat_replication]):
+            self.assertEqual(self.s.current_state(cluster), ('off', 0, CaseInsensitiveSet(), CaseInsensitiveSet(),
+                                                             CaseInsensitiveSet([anotherlocal.name, local.name,
+                                                                                 remote.name, diffremote.name])))
+
+        # prefer_remote must not treat a replica without a site as remote
+        config = ClusterConfig(1, {'synchronous_mode': True, 'synchronous_cross_site': 'prefer_remote',
+                                   'synchronous_node_count': 5}, 1)
+        cluster = Cluster(True, config, leader, Status.empty(), [me, local, remote, anotherlocal, diffremote, nosite],
+                          None, SyncState(0, me.name, None, 0), None, None, None)
         global_config.update(cluster)
 
         with patch.object(Postgresql, "_cluster_info_state_get",
@@ -449,7 +560,7 @@ class TestSync(BaseTestPostgresql):
         config = ClusterConfig(1, {'synchronous_mode': True, 'synchronous_cross_site': 'any',
                                    'synchronous_node_count': 2}, 1)
         cluster = Cluster(True, config, leader, Status.empty(), [me, local, remote, anotherlocal], None,
-                          SyncState(0, me.name, None, 0, SyncCrossSiteMode.LOCAL_ONLY), None, None, None)
+                          SyncState(0, me.name, None, 0), None, None, None)
         global_config.update(cluster)
 
         with patch.object(Postgresql, "_cluster_info_state_get", side_effect=['', 'remote_apply', pg_stat_replication]):
@@ -465,7 +576,7 @@ class TestSync(BaseTestPostgresql):
         config = ClusterConfig(1, {'synchronous_mode': 'quorum', 'synchronous_cross_site': 'balanced',
                                    'synchronous_node_count': 1}, 1)
         cluster = Cluster(True, config, Leader(-1, 28, leader), Status.empty(), [leader, local, remote], None,
-                          SyncState(0, leader.name, None, 0, SyncCrossSiteMode.BALANCED), None, None, None)
+                          SyncState(0, leader.name, None, 0), None, None, None)
         global_config.update(cluster)
         pg_stat_replication = [
             {'pid': 100, 'application_name': remote.name, 'sync_state': 'quorum', 'flush_lsn': 1, 'replay_lsn': 1},
@@ -476,3 +587,75 @@ class TestSync(BaseTestPostgresql):
             state = self.s.current_state(cluster)
 
         self.assertEqual(state.active, CaseInsensitiveSet([local.name]))
+
+        # In priority mode, balanced also picks a promotable local replica over a nofailover remote one
+        config = ClusterConfig(1, {'synchronous_mode': True, 'synchronous_cross_site': 'balanced',
+                                   'synchronous_node_count': 1}, 1)
+        cluster = Cluster(True, config, Leader(-1, 28, leader), Status.empty(), [leader, local, remote], None,
+                          SyncState(0, leader.name, None, 0), None, None, None)
+        global_config.update(cluster)
+        pg_stat_replication = [
+            {'pid': 100, 'application_name': remote.name, 'sync_state': 'async', 'flush_lsn': 1, 'replay_lsn': 1},
+            {'pid': 101, 'application_name': local.name, 'sync_state': 'async', 'flush_lsn': 1, 'replay_lsn': 1}]
+
+        with patch.object(Postgresql, "_cluster_info_state_get",
+                          side_effect=['', 'remote_apply', pg_stat_replication]):
+            self.assertEqual(self.s.current_state(cluster).active, CaseInsensitiveSet([local.name]))
+
+        # and so does prefer_remote
+        config = ClusterConfig(1, {'synchronous_mode': True, 'synchronous_cross_site': 'prefer_remote',
+                                   'synchronous_node_count': 1}, 1)
+        cluster = Cluster(True, config, Leader(-1, 28, leader), Status.empty(), [leader, local, remote], None,
+                          SyncState(0, leader.name, None, 0), None, None, None)
+        global_config.update(cluster)
+
+        with patch.object(Postgresql, "_cluster_info_state_get",
+                          side_effect=['', 'remote_apply', pg_stat_replication]):
+            self.assertEqual(self.s.current_state(cluster).active, CaseInsensitiveSet([local.name]))
+
+        # In quorum mode, prefer_local adds only one remote replica when the local replica is nofailover
+        local_nf = Member(0, 'local_nf', 28, {'state': PostgresqlState.RUNNING, 'site': 'dc1',
+                                              'tags': {'nofailover': True}})
+        remote1 = Member(0, 'remote1', 28, {'state': PostgresqlState.RUNNING, 'site': 'dc2'})
+        remote2 = Member(0, 'remote2', 28, {'state': PostgresqlState.RUNNING, 'site': 'dc2'})
+        config = ClusterConfig(1, {'synchronous_mode': 'quorum', 'synchronous_cross_site': 'prefer_local',
+                                   'synchronous_node_count': 1}, 1)
+        cluster = Cluster(True, config, Leader(-1, 28, leader), Status.empty(), [leader, local_nf, remote1, remote2],
+                          None, SyncState(0, leader.name, None, 0), None, None, None)
+        global_config.update(cluster)
+        pg_stat_replication = [
+            {'pid': 102, 'application_name': local_nf.name, 'sync_state': 'async', 'flush_lsn': 1, 'replay_lsn': 1},
+            {'pid': 103, 'application_name': remote1.name, 'sync_state': 'async', 'flush_lsn': 1, 'replay_lsn': 2},
+            {'pid': 104, 'application_name': remote2.name, 'sync_state': 'async', 'flush_lsn': 1, 'replay_lsn': 1}]
+
+        with patch.object(Postgresql, "_cluster_info_state_get",
+                          side_effect=['', 'remote_apply', pg_stat_replication]):
+            self.assertEqual(self.s.current_state(cluster).active, CaseInsensitiveSet([remote1.name]))
+
+        # balanced keeps the current synchronous standby when a replica from another remote site connects
+        a_dc2 = Member(0, 'a_dc2', 28, {'state': PostgresqlState.RUNNING, 'site': 'dc2'})
+        b_dc3 = Member(0, 'b_dc3', 28, {'state': PostgresqlState.RUNNING, 'site': 'dc3'})
+        config = ClusterConfig(1, {'synchronous_mode': True, 'synchronous_cross_site': 'balanced',
+                                   'synchronous_node_count': 1}, 1)
+        cluster = Cluster(True, config, Leader(-1, 28, leader), Status.empty(), [leader, a_dc2, b_dc3], None,
+                          SyncState(0, leader.name, b_dc3.name, 0), None, None, None)
+        global_config.update(cluster)
+        pg_stat_replication = [
+            {'pid': 102, 'application_name': a_dc2.name, 'sync_state': 'async', 'flush_lsn': 1, 'replay_lsn': 1},
+            {'pid': 103, 'application_name': b_dc3.name, 'sync_state': 'sync', 'flush_lsn': 1, 'replay_lsn': 1}]
+
+        with patch.object(Postgresql, "_cluster_info_state_get",
+                          side_effect=[b_dc3.name, 'remote_apply', pg_stat_replication]):
+            self.assertEqual(self.s.current_state(cluster).active, CaseInsensitiveSet([b_dc3.name]))
+
+        # and picks the remote site whose replica has a higher sync_priority
+        b_dc3 = Member(0, 'b_dc3', 28, {'state': PostgresqlState.RUNNING, 'site': 'dc3',
+                                        'tags': {'sync_priority': 5}})
+        cluster = Cluster(True, config, Leader(-1, 28, leader), Status.empty(), [leader, a_dc2, b_dc3], None,
+                          SyncState(0, leader.name, None, 0), None, None, None)
+        global_config.update(cluster)
+        pg_stat_replication[1]['sync_state'] = 'async'
+
+        with patch.object(Postgresql, "_cluster_info_state_get",
+                          side_effect=['', 'remote_apply', pg_stat_replication]):
+            self.assertEqual(self.s.current_state(cluster).active, CaseInsensitiveSet([b_dc3.name]))
