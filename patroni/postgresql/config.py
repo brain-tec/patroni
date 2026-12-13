@@ -719,7 +719,10 @@ class ConfigHandler(object):
         if not member or not member.conn_url or member.name == self._postgresql.name:
             return None
         ret = member.conn_kwargs(self.replication)
-        ret['application_name'] = self._postgresql.name
+        if isinstance(member, RemoteMember):
+            ret['application_name'] = member.application_name or self._postgresql.name
+        else:
+            ret['application_name'] = self._postgresql.name
         ret.setdefault('sslmode', 'prefer')
         if self._postgresql.major_version >= AUTH_ALLOWED_PARAMETERS_VERSIONS['gssencmode']:
             ret.setdefault('gssencmode', 'prefer')
@@ -1504,6 +1507,14 @@ class ConfigHandler(object):
         :returns: ``True`` if value was updated, ``None`` otherwise.
         """
         return self._set_server_parameter('synchronous_standby_names', value, reload=True) or None
+
+    @property
+    def requested_synchronous_standby_names(self) -> Optional[str]:
+        """Get ``synchronous_standby_names`` value that Patroni writes to ``postgresql.conf``.
+
+        :returns: the value, if any, otherwise ``None``.
+        """
+        return self._server_parameters.get('synchronous_standby_names')
 
     def set_synchronized_standby_slots(self, value: Optional[str], reload: bool = False) -> bool:
         """Update ``synchronized_standby_slots`` parameter.

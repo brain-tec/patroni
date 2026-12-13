@@ -20,7 +20,7 @@ import patroni.psycopg as psycopg
 from patroni import global_config
 from patroni.async_executor import CriticalTask
 from patroni.collections import CaseInsensitiveDict, CaseInsensitiveSet
-from patroni.dcs import RemoteMember
+from patroni.dcs import Member, RemoteMember
 from patroni.exceptions import PatroniException, PostgresConnectionException
 from patroni.file_perm import pg_perm
 from patroni.postgresql import PgIsReadyStatus, Postgresql
@@ -775,6 +775,21 @@ class TestPostgresql(BaseTestPostgresql):
         task.reset()
         task.cancel()
         self.assertFalse(self.p.promote(0, task))
+
+    def test_notify_peers_after_requesting_promotion(self):
+        notify = Mock()
+        self.p.set_role(PostgresqlRole.REPLICA)
+
+        def confirm_promotion(_):
+            notify.assert_called_once_with()
+            self.assertEqual(self.p.role, PostgresqlRole.PROMOTED)
+            return True
+
+        with patch.object(self.p, 'pg_ctl', side_effect=(False, True)), \
+                patch.object(self.p, '_wait_promote', side_effect=confirm_promotion):
+            self.assertFalse(self.p.promote(0, CriticalTask(), after_promote=notify))
+            notify.assert_not_called()
+            self.assertTrue(self.p.promote(0, CriticalTask(), after_promote=notify))
 
     def test_timeline_wal_position(self):
         self.assertEqual(self.p.timeline_wal_position(), (1, 2, 1, 1, 1))
@@ -1626,6 +1641,20 @@ class TestPostgresql2(BaseTestPostgresql):
         gucs = self.p.available_gucs
         self.assertIsInstance(gucs, CaseInsensitiveSet)
         self.assertEqual(gucs, mock_available_gucs.return_value)
+
+    def test_primary_conninfo_application_name(self):
+        local_member = Member(0, 'primary', 1, {'conn_url': 'postgres://replicator@127.0.0.1/postgres'})
+        params = self.p.config.primary_conninfo_params(local_member)
+        self.assertEqual(params['application_name'], self.p.name)
+
+        remote_member = RemoteMember('remote', {'conn_kwargs': {'host': 'remote.example'}})
+        params = self.p.config.primary_conninfo_params(remote_member)
+        self.assertEqual(params['application_name'], self.p.name)
+
+        remote_member = RemoteMember('remote', {'application_name': 'standby_cluster',
+                                                'conn_kwargs': {'host': 'remote.example'}})
+        params = self.p.config.primary_conninfo_params(remote_member)
+        self.assertEqual(params['application_name'], 'standby_cluster')
 
     def test_cluster_info_query(self):
         self.assertIn('diff(pg_catalog.pg_current_wal_flush_lsn(', self.p.cluster_info_query)
