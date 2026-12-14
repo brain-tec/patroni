@@ -23,6 +23,7 @@ import tempfile
 import time
 
 from collections import OrderedDict
+from enum import Enum
 from json import JSONDecoder
 from shlex import split
 from typing import Any, Callable, cast, Dict, Iterator, List, Mapping, Optional, Tuple, Type, TYPE_CHECKING, Union
@@ -46,6 +47,29 @@ DEC_RE = re.compile(r'^[-+]?(0|[1-9][0-9]*)')
 HEX_RE = re.compile(r'^[-+]?0x[0-9a-fA-F]+')
 DBL_RE = re.compile(r'^[-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?')
 WHITESPACE_RE = re.compile(r'[ \t\n\r]*', re.VERBOSE | re.MULTILINE | re.DOTALL)
+
+
+class SyncCrossSiteMode(str, Enum):
+    """Possible values of ``synchronous_cross_site``, which controls the sites of synchronous standbys.
+
+    Sites are compared with the site of the primary, see :ref:`site_awareness_synchronous` for details.
+
+    :cvar ANY: replicas from any site.
+    :cvar BALANCED: replicas picked round-robin across sites.
+    :cvar LOCAL_ONLY: only replicas from the site of the primary.
+    :cvar REMOTE_ONLY: only replicas from other sites.
+    :cvar PREFER_LOCAL: replicas from the site of the primary, padded with replicas from other sites if there are
+        not enough.
+    :cvar PREFER_REMOTE: replicas from other sites, padded with replicas from the site of the primary if there are
+        not enough.
+    """
+
+    ANY = 'any'
+    BALANCED = 'balanced'
+    LOCAL_ONLY = 'local_only'
+    REMOTE_ONLY = 'remote_only'
+    PREFER_LOCAL = 'prefer_local'
+    PREFER_REMOTE = 'prefer_remote'
 
 
 def get_conversion_table(base_unit: str) -> Dict[str, Dict[str, Union[int, float]]]:
@@ -1209,6 +1233,27 @@ def keepalive_socket_options(timeout: int, idle: int, cnt: int = 3) -> Iterator[
     if TCP_KEEPCNT is not None:
         cnt = apply_keepalive_limit('TCP_KEEPCNT', cnt)
         yield (socket.IPPROTO_TCP, TCP_KEEPCNT, cnt)
+
+
+def keepalive_libpq_params(timeout: int, idle: int, cnt: int = 3) -> Dict[str, int]:
+    """Get libpq connection parameters that configure TCP keepalive the same way as :func:`keepalive_socket_options`.
+
+    .. note::
+        libpq ignores parameters that are not supported by the platform, but fails to connect if a value is out of the
+        range allowed by the platform, therefore values are limited with :func:`apply_keepalive_limit`.
+
+    :param timeout: value for ``tcp_user_timeout``, in seconds.
+    :param idle: value for ``keepalives_idle``.
+    :param cnt: value for ``keepalives_count``.
+
+    :returns: a :class:`dict` with ``keepalives_idle``, ``keepalives_interval``, ``keepalives_count``, and
+        ``tcp_user_timeout`` (in milliseconds) connection parameters.
+    """
+    idle = apply_keepalive_limit('TCP_KEEPIDLE', idle)
+    return {'keepalives_idle': idle,
+            'keepalives_interval': keepalive_intvl(timeout, idle, cnt),
+            'keepalives_count': apply_keepalive_limit('TCP_KEEPCNT', cnt),
+            'tcp_user_timeout': apply_keepalive_limit('TCP_USER_TIMEOUT', int(timeout * 1000))}
 
 
 def enable_keepalive(sock: socket.socket, timeout: int, idle: int, cnt: int = 3) -> None:
