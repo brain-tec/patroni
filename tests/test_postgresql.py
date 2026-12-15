@@ -9,7 +9,8 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 from threading import current_thread, Thread
-from unittest.mock import call, MagicMock, Mock, mock_open, patch, PropertyMock
+from unittest import mock
+from unittest.mock import MagicMock, Mock, mock_open, patch, PropertyMock
 
 import psutil
 
@@ -109,6 +110,7 @@ Data page checksum version:           0
 class TestPostgresql(BaseTestPostgresql):
 
     @patch('subprocess.call', Mock(return_value=0))
+    @patch('subprocess.check_output', Mock(return_value=b'postgres (PostgreSQL) 19.0'))
     @patch('os.rename', Mock())
     @patch('patroni.postgresql.CallbackExecutor', Mock())
     @patch.object(Postgresql, 'get_major_version', Mock(return_value=140000))
@@ -157,8 +159,9 @@ class TestPostgresql(BaseTestPostgresql):
         replacement.wait.side_effect = lambda timeout: setattr(replacement.is_running, 'return_value', False)
         with patch('patroni.postgresql.logger.warning', side_effect=AssertionError('guard used the normal logger')):
             self.assertIsNone(self.p.shutdown_fence(5))
-        self.assertEqual(calls.mock_calls, [call.signal_stop('fast', pg_ctl)] * 3 + [call.wait(timeout=5),
-                         call.signal_stop('immediate', pg_ctl), call.wait(timeout=5), call.signal_kill(), call.wait()])
+        self.assertEqual(calls.mock_calls, [mock.call.signal_stop('fast', pg_ctl)] * 3 + [mock.call.wait(timeout=5),
+                         mock.call.signal_stop('immediate', pg_ctl), mock.call.wait(timeout=5),
+                         mock.call.signal_kill(), mock.call.wait()])
         replacement.signal_stop.assert_called_once_with('fast', pg_ctl)
         replacement.wait.assert_called_once_with(timeout=5)
         replacement.signal_kill.assert_not_called()
@@ -855,6 +858,36 @@ class TestPostgresql(BaseTestPostgresql):
     def test_restore_configuration_files(self):
         self.p.config.restore_configuration_files()
 
+        with patch.object(Postgresql, 'major_version', PropertyMock(return_value=180000)), \
+                patch.object(type(self.p.config), '_configuration_to_save',
+                             PropertyMock(return_value=['pg_hosts.conf'])), \
+                patch('os.path.isfile', Mock(return_value=False)), \
+                patch('builtins.open') as mock_open_file:
+            self.p.config.restore_configuration_files()
+            mock_open_file.assert_not_called()
+
+    def test_replace_pg_hosts(self):
+        self.p.config._config['pg_hosts'] = ['192.0.2.1 example.com']
+        with patch.object(Postgresql, 'major_version', PropertyMock(return_value=190000)):
+            self.assertTrue(self.p.config.replace_pg_hosts())
+            with open(self.p.config._pg_hosts_conf) as f:
+                self.assertIn('192.0.2.1 example.com', f.read())
+            self.p.config.write_postgresql_conf()
+            with open(self.p.config.postgresql_conf) as f:
+                self.assertIn("hosts_file = '{}'".format(ConfigWriter.escape(self.p.config._pg_hosts_conf)), f.read())
+
+            self.p.config._server_parameters['hosts_file'] = '/tmp/custom_pg_hosts.conf'
+            self.assertIsNone(self.p.config.replace_pg_hosts())
+
+        os.unlink(self.p.config._pg_hosts_conf)
+        self.p.config._server_parameters.pop('hosts_file')
+        with patch.object(Postgresql, 'major_version', PropertyMock(return_value=180000)):
+            self.assertIsNone(self.p.config.replace_pg_hosts())
+            self.assertFalse(os.path.exists(self.p.config._pg_hosts_conf))
+            self.p.config.write_postgresql_conf()
+            with open(self.p.config.postgresql_conf) as f:
+                self.assertNotIn('hosts_file', f.read())
+
     def test_can_create_replica_without_replication_connection(self):
         self.p.config._config['create_replica_method'] = []
         self.assertFalse(self.p.can_create_replica_without_replication_connection(None))
@@ -902,10 +935,12 @@ class TestPostgresql(BaseTestPostgresql):
         mock_info.reset_mock()
         config = deepcopy(self.p.config._config)
 
-        # hba/ident_changed
+        # hba/ident/pg_hosts_changed
         config['pg_hba'] = ['']
         config['pg_ident'] = ['']
-        self.p.reload_config(config)
+        config['pg_hosts'] = ['']
+        with patch.object(Postgresql, 'major_version', PropertyMock(return_value=190000)):
+            self.p.reload_config(config)
         mock_info.assert_called_once_with('Reloading PostgreSQL configuration.')
         self.assertEqual(self.p.pending_restart_reason, CaseInsensitiveDict())
 
@@ -1478,6 +1513,7 @@ class TestPostgresql(BaseTestPostgresql):
 class TestPostgresql2(BaseTestPostgresql):
 
     @patch('subprocess.call', Mock(return_value=0))
+    @patch('subprocess.check_output', Mock(return_value=b'postgres (PostgreSQL) 19.0'))
     @patch('os.rename', Mock())
     @patch('patroni.postgresql.CallbackExecutor', Mock())
     @patch.object(Postgresql, 'get_major_version', Mock(return_value=140000))
