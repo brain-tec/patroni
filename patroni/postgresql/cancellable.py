@@ -43,18 +43,29 @@ class CancellableExecutor(object):
             return logger.exception('Failed to execute %s', cmd)
         return True
 
+    def _collect_children(self) -> None:
+        """Remember the running children of the process, keeping the ones that are already known.
+
+        This method must be executed only when the `_lock` is acquired"""
+
+        if self._process is None:
+            return
+        try:
+            known = {child.pid for child in self._process_children}
+            self._process_children.extend(child for child in self._process.children(recursive=True)
+                                          if child.pid not in known)
+        except psutil.Error:
+            pass
+
     def _kill_process(self) -> None:
         with self._lock:
-            if self._process is not None and self._process.is_running() and not self._process_children:
+            if self._process is not None and self._process.is_running():
                 try:
                     self._process.suspend()  # Suspend the process before getting list of children
                 except psutil.Error as e:
                     logger.info('Failed to suspend the process: %s', e)
 
-                try:
-                    self._process_children = self._process.children(recursive=True)
-                except psutil.Error:
-                    pass
+                self._collect_children()
 
                 try:
                     self._process.kill()
@@ -228,13 +239,24 @@ class CancellableSubprocess(CancellableExecutor):
                 return
 
             logger.info('Terminating %s', self._process_cmd)
+            # The process may exit on SIGTERM without stopping its children, find them while it is still alive
+            self._collect_children()
             self._process.terminate()
 
+        exited = False
         for _ in polling_loop(10):
             with self._lock:
-                if self._process is None or not self._process.is_running():
+                if self._process is None:
                     return
-            if kill:
+                try:
+                    # an exited process stays a zombie while call() is still reading its pipes
+                    exited = not self._process.is_running() or self._process.status() == psutil.STATUS_ZOMBIE
+                except psutil.NoSuchProcess:
+                    exited = True
+            if exited or kill:
                 break
 
-        self._kill_process()
+        if not exited:
+            self._kill_process()
+        # children that inherited the pipes keep call() from reaching its finally block
+        self._kill_children()
