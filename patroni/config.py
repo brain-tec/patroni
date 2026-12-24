@@ -552,7 +552,7 @@ class Config(object):
                                         'cafile', 'ciphers', 'verify_client', 'http_extra_headers',
                                         'https_extra_headers', 'allowlist', 'allowlist_include_members',
                                         'request_queue_size', 'thread_pool_size', 'handshake_timeout',
-                                        'request_timeout', 'server_tokens'])
+                                        'request_timeout', 'server_tokens', 'max_request_body_size'])
         _set_section_values('ctl', ['insecure', 'cacert', 'certfile', 'keyfile', 'keyfile_password'])
         _set_section_values('postgresql', ['listen', 'connect_address', 'proxy_address',
                                            'config_dir', 'data_dir', 'pgpass', 'bin_dir'])
@@ -578,7 +578,8 @@ class Config(object):
                     ret[first][second] = value
 
         for first, params in (('restapi', ('request_queue_size', 'thread_pool_size',
-                                           'handshake_timeout', 'request_timeout')),
+                                           'handshake_timeout', 'request_timeout',
+                                           'max_request_body_size')),
                               ('log', ('max_queue_size', 'file_size', 'file_num', 'mode'))):
             for second in params:
                 value = ret.get(first, {}).pop(second, None)
@@ -708,7 +709,7 @@ class Config(object):
                     elif suffix in ('LABELS', 'SET_ACLS', 'AUTH_DATA', 'BOOTSTRAP_LABELS'):
                         value = _parse_dict(value)
                     elif suffix in ('USE_PROXIES', 'REGISTER_SERVICE', 'USE_ENDPOINTS', 'BYPASS_API_SERVICE',
-                                    'VERIFY', 'VERIFY_HOSTNAME', 'HOSTNAME_CHECKS_COMMON_NAME'):
+                                    'VERIFY', 'VERIFY_HOSTNAME', 'HOSTNAME_CHECKS_COMMON_NAME', 'USE_SSL'):
                         value = parse_bool(value)
                     if value is not None:
                         ret[name.lower()][suffix.lower()] = value

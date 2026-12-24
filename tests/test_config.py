@@ -167,6 +167,13 @@ class TestConfig(unittest.TestCase):
             env_config = Config._build_environment_configuration()
         self.assertEqual(env_config, {'consul': {'host': '127.0.0.1:8501', 'scheme': 'https'}})
 
+    def test_zookeeper_use_ssl_from_environment(self):
+        for value, expected in (('false', False), ('off', False), ('true', True), ('on', True)):
+            with patch.dict('os.environ', {'PATRONI_ZOOKEEPER_HOSTS': "'host1:2181'",
+                                           'PATRONI_ZOOKEEPER_USE_SSL': value}, clear=True):
+                env_config = Config._build_environment_configuration()
+            self.assertEqual(env_config, {'zookeeper': {'hosts': ['host1:2181'], 'use_ssl': expected}})
+
     @patch('tempfile.mkstemp', Mock(return_value=[3000, 'blabla']))
     @patch('os.path.exists', Mock(return_value=True))
     @patch('os.remove', Mock(side_effect=IOError))
@@ -339,6 +346,15 @@ class TestConfig(unittest.TestCase):
 
         input_params['max_connections'] = 10
         expected_params.pop('max_connections')
+        self.assertEqual(self.config._process_postgresql_parameters(input_params), expected_params)
+
+        # boolean parameters accept the same prefixes as PostgreSQL
+        expected_params.update({'track_commit_timestamp': 't', 'wal_log_hints': 'f'})
+        input_params.update({'track_commit_timestamp': 't', 'wal_log_hints': 'f'})
+        self.assertEqual(self.config._process_postgresql_parameters(input_params), expected_params)
+
+        input_params['wal_log_hints'] = 'o'
+        expected_params.pop('wal_log_hints')
         self.assertEqual(self.config._process_postgresql_parameters(input_params), expected_params)
 
     def test__validate_and_adjust_timeouts(self):
