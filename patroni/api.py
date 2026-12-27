@@ -17,7 +17,7 @@ import sys
 import time
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from ipaddress import ip_address, ip_network, IPv4Network, IPv6Network
+from ipaddress import ip_address, ip_network, IPv4Network, IPv6Address, IPv6Network
 from socketserver import TCPServer, ThreadingMixIn
 from typing import Any, Callable, cast, Dict, Iterator, List, NamedTuple, Optional, Tuple, TYPE_CHECKING, Union
 from urllib.parse import parse_qs, urlparse
@@ -1637,6 +1637,7 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
         self.interrupter = Interrupter()
         self.__listen = None
         self.__started = False
+        self.__dual_stack = False
         self.request_queue_size = int(config.get('request_queue_size', 5))
         self.request_timeout: int = 5
         self.max_request_body_size: int = DEFAULT_MAX_REQUEST_BODY_SIZE
@@ -1812,10 +1813,14 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
         allowlist_check_members = allowlist_check_members and policy.allowlist_include_members
         if policy.allowlist or allowlist_check_members:
             incoming_ip = ip_address(rh.client_address[0])
+            incoming_ips = [incoming_ip]
+            # A dual stack socket reports IPv4 clients as IPv4-mapped IPv6 addresses, e.g. ::ffff:127.0.0.1
+            if isinstance(incoming_ip, IPv6Address) and incoming_ip.ipv4_mapped:
+                incoming_ips.append(incoming_ip.ipv4_mapped)
 
             members_ips = tuple(self.__members_ips()) if allowlist_check_members else ()
 
-            if not any(incoming_ip in net for net in policy.allowlist + members_ips):
+            if not any(ip in net for net in policy.allowlist + members_ips for ip in incoming_ips):
                 return rh.write_response(403, 'Access is denied')
 
         if policy.require_client_cert and (not hasattr(rh.request, 'getpeercert') or not rh.request.getpeercert()):
@@ -1833,6 +1838,9 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
         ``HTTPServer.server_bind`` performs a reverse DNS lookup that Patroni does not need and that can block startup
         when name resolution is slow.
         """
+        if self.__dual_stack:
+            # Whether an IPv6 socket accepts IPv4 connections by default depends on the platform
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, False)
         TCPServer.server_bind(self)
         self.server_name = str(self.server_address[0])
         self.server_port = self.server_address[1]
@@ -1876,6 +1884,7 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
         info.sort(key=lambda x: x[0] == socket.AF_INET, reverse=not dual_stack)
 
         self.address_family = info[0][0]
+        self.__dual_stack = dual_stack and hostname is None and self.address_family == socket.AF_INET6
         try:
             HTTPServer.__init__(self, (info[0][1], info[0][2]), RestApiHandler)
         except socket.error:
